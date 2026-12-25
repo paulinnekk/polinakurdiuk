@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polina Kurdiuk · Photo manager</title>
+<style>
+body{background:#faf9f6;color:#24221f;max-width:1080px;margin:5% auto;padding:0 4%;font:15px/1.6 system-ui}
+h1,h2{font:normal 38px Georgia}h2{font-size:26px}
+button,input,textarea,select{font:inherit;padding:7px;border:1px solid #bcb8b1;background:white;max-width:100%;box-sizing:border-box}
+button,select,summary{cursor:pointer}button:hover{background:#eee}
+button.primary{background:#222;color:white;padding:8px 20px}
+textarea{width:100%}label{display:block;margin:8px 0}
+#drop{padding:32px;text-align:center;border:1px dashed #999;margin:20px 0}
+#tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:20px}
+img{width:100%;height:180px;object-fit:contain;background:#eee}
+article{overflow-wrap:anywhere}
+details{margin:26px 0;border-block:1px solid #ddd;padding:16px 0}
+#status{position:sticky;top:0;background:#faf9f6;color:#68402c;padding:10px 0}
+fieldset{border:0;padding:0;min-width:0}
+</style>
+<h1>Polina Kurdiuk / Studio</h1>
+<p>Choose the unzipped website folder containing Manager.html and build.py. Leave your original photos where they are. Work stays on this Mac until you push with GitHub Desktop.</p>
+<button id="openRoot" class="primary">Choose project folder</button>
+<div id="status" role="status"></div>
+<fieldset hidden id="studio">
+<section>
+<h2>Homepage photo</h2>
+<img hidden id="homePreview" alt="Homepage photograph" style="max-width:540px;height:auto;max-height:300px">
+<div id="homeStatus" role="status"></div>
+<label>Choose homepage photo <input id="homeFile" type="file" accept="image/jpeg,image/png,image/webp"></label>
+<button class="primary" id="saveHome" disabled>Save homepage photo</button>
+<button id="removeHome" hidden>Use collection photo instead</button>
+<p>This separate photo links to Collections. Choose a landscape with space in the middle for your name. The bundled _site preview stays unchanged until the next build.</p>
+</section>
+<details>
+<summary>About & contact</summary>
+<label>Biography and photography background<textarea id="bio" rows="6"></textarea></label>
+<label>Email <input type="email" id="email"></label>
+<label>Social profile links, one https:// address per line<textarea id="social"></textarea></label>
+<img hidden id="portraitPreview" alt="About page portrait" style="width:220px;max-width:100%;height:auto;max-height:300px">
+<div id="portraitStatus" role="status"></div>
+<label>Choose portrait <input id="portrait" type="file" accept="image/jpeg,image/png,image/webp"></label>
+<p>Choose a JPEG, PNG or WebP, then click Save profile. The bundled _site preview stays unchanged until the website is rebuilt.</p>
+<button id="saveProfile">Save profile</button>
+</details>
+<select id="choose"></select>
+<h2 id="heading">New collection</h2>
+<div id="create"><input id="title" placeholder="Collection name"></div>
+<label>Collection date
+<select id="precision">
+<option value="">No date</option>
+<option value="date">Specific date</option>
+<option value="month">Month and year</option>
+<option value="year">Year only</option>
+<option value="range">Year range</option>
+</select>
+</label>
+<div style="margin-bottom:16px">
+<input id="date" aria-label="Specific date" type="date" hidden>
+<input id="month" aria-label="Month and year" type="month" hidden>
+<input id="year" aria-label="Year" placeholder="Year" type="number" min="1000" max="9999" hidden>
+<input id="endYear" aria-label="End year" placeholder="End year" type="number" min="1000" max="9999" hidden>
+<button id="add">Create folder</button>
+<button id="saveDate" hidden>Save date</button>
+</div>
+<div id="editor" hidden>
+<label id="drop">Drop JPEG, PNG or WebP files here or <input id="files" type="file" multiple accept="image/jpeg,image/png,image/webp"></label>
+<p>Imports save immediately as optimized copies. Use arrows to reorder. Cover sets the collection thumbnail. Home selects a collection photo when no separate homepage photo is saved. Both save automatically. Rename or delete entire folders in Finder.</p>
+<div id="tiles"></div>
+</div>
+</fieldset>
+<script>
+const $=id=>document.getElementById(id)
+let root,photos,dir,order,cover,home
+const urls=[]
+function message(text){$('status').textContent=text}
+async function run(fn){
+  $('studio').disabled=$('openRoot').disabled=true
+  try{await fn()}
+  catch(e){message(e.message+' — reopen the project if needed.')}
+  finally{$('studio').disabled=$('openRoot').disabled=false}
+}
+async function read(folder,name){
+  try{return JSON.parse(await (await (await folder.getFileHandle(name)).getFile()).text())}
+  catch(e){if(e.name==='NotFoundError')return null;throw e}
+}
+async function write(folder,name,data){
+  const handle=await folder.getFileHandle(name,{create:true})
+  const stream=await handle.createWritable()
+  await stream.write(data instanceof Blob?data:JSON.stringify(data,null,2))
+  await stream.close()
+}
+$('openRoot').onclick=()=>run(async()=>{
+  if(!window.showDirectoryPicker)throw Error('Use recent desktop Chrome')
+  const selected=await showDirectoryPicker({mode:'readwrite'})
+  $('studio').hidden=true
+  try{await selected.getFileHandle('build.py')}
+  catch(e){
+    if(e.name!=='NotFoundError')throw e
+    message('“'+selected.name+'” is missing build.py. Choose the unzipped folder containing both Manager.html and build.py. If you selected photos or _site, go up one folder.')
+    return
+  }
+  const profile=await read(selected,'profile.json')
+  photos=await selected.getDirectoryHandle('photos',{create:true})
+  root=selected
+  $('portrait').value=''
+  await showPortrait()
+  await loadHomepage()
+  for(const key of ['bio','email','social'])$(key).value=profile?.[key]||''
+  $('studio').hidden=false
+  await refresh('')
+  message('Project open. Select a collection or create one.')
+})
+async function refresh(name){
+  const names=[]
+  for await(const entry of photos.values())if(entry.kind==='directory'&&!entry.name.startsWith('.'))names.push(entry.name)
+  $('choose').replaceChildren(new Option('New collection',''),...names.sort().reverse().map(n=>new Option(n,n)))
+  $('choose').value=name
+  await load()
+}
+$('choose').onchange=()=>run(load)
+let layout
+function showDateFields(){
+  const type=$('precision').value
+  $('date').hidden=type!=='date'
+  $('month').hidden=type!=='month'
+  $('year').hidden=!['year','range'].includes(type)
+  $('year').placeholder=type==='range'?'Start year':'Year'
+  $('endYear').hidden=type!=='range'
+}
+$('precision').onchange=showDateFields
+function setDate(value){
+  const type=({'0':'','4':'year','7':'month','9':'range','10':'date'})[value.length]
+  $('precision').value=type
+  for(const id of ['date','month','year','endYear'])$(id).value=''
+  if(type==='range')[$('year').value,$('endYear').value]=value.split('-')
+  else if(type)$(type).value=value
+  showDateFields()
+}
+function selectedDate(){
+  const type=$('precision').value
+  if(!type)return ''
+  if(type==='date'||type==='month'){
+    const value=$(type).value
+    if(!/^[1-9]\d{3}-/.test(value))throw Error('Choose a valid '+type+' with a four-digit year')
+    return value
+  }
+  const start=$('year').value,end=$('endYear').value
+  if(!/^[1-9]\d{3}$/.test(start))throw Error('Enter a four-digit year')
+  if(type==='year')return start
+  if(!/^[1-9]\d{3}$/.test(end)||end<=start)throw Error('End year must be later than start year')
+  return start+'-'+end
+}
+function folderParts(name){
+  const match=name.match(/^([1-9]\d{3}(?:-\d{4}|-\d{2}(?:-\d{2})?)?) (.+)$/)
+  return match?{date:match[1],title:match[2]}:{date:'',title:name}
+}
+$('saveDate').onclick=()=>run(async()=>{
+  const date=selectedDate()
+  await write(dir,'layout.json',{...layout,order,cover,date})
+  layout.date=date
+  message(date?'Collection date saved.':'Date hidden on the website.')
+})
+$('add').onclick=()=>run(async()=>{
+  const name=$('title').value.trim(),date=selectedDate()
+  if(!name||name.startsWith('.')||/[\\/:*?"<>|]/.test(name))throw Error('Enter a valid collection name')
+  const path=(date?date+' ':'')+name
+  for await(const entry of photos.values()){
+    if(entry.name.toLowerCase()===path.toLowerCase())throw Error('This folder already exists. Select it from the collection list.')
+  }
+  const folder=await photos.getDirectoryHandle(path,{create:true})
+  if(!date&&folderParts(name).date)await write(folder,'layout.json',{title:name,date:''})
+  await refresh(path)
+})
+async function load(){
+  const name=$('choose').value
+  $('heading').textContent=name||'New collection'
+  $('editor').hidden=!name
+  $('create').hidden=$('add').hidden=!!name
+  $('saveDate').hidden=!name
+  $('title').value=''
+  setDate('')
+  message('')
+  if(!name)return
+  dir=await photos.getDirectoryHandle(name)
+  const config=await read(dir,'layout.json')
+  layout=config||{}
+  const parts=folderParts(name)
+  $('heading').textContent=layout.title??parts.title
+  setDate(layout.date??parts.date)
+  const names=[]
+  for await(const f of dir.values())if(f.kind==='file'&&!f.name.startsWith('.')&&/\.(jpe?g|webp|png)$/i.test(f.name))names.push(f.name)
+  order=[...new Set([...(config?.order||[]).filter(n=>names.includes(n)),...names.sort()])]
+  cover=order.includes(config?.cover)?config.cover:order[0]
+  const selected=await read(root,'home.json')
+  home=selected?.folder===name?selected.name:null
+  await draw()
+}
+async function save(){
+  await write(dir,'layout.json',{...layout,order,cover})
+  message('Saved locally · '+order.length+' photographs')
+}
+async function draw(){
+  urls.splice(0).forEach(url=>URL.revokeObjectURL(url))
+  $('tiles').replaceChildren()
+  for(const [i,name] of order.entries()){
+    const card=document.createElement('article')
+    const file=await (await dir.getFileHandle(name)).getFile()
+    const img=new Image()
+    img.loading='lazy'
+    img.src=URL.createObjectURL(file)
+    urls.push(img.src)
+    card.append(img,document.createTextNode(name))
+    for(const type of hasHomepage?['Cover']:['Cover','Home']){
+      const label=document.createElement('label'),input=document.createElement('input')
+      input.type='radio'
+      input.name=type
+      input.checked=type==='Cover'?cover===name:home===name
+      input.onchange=()=>run(async()=>{
+        if(type==='Cover')cover=name
+        else{
+          await write(root,'home.json',{folder:dir.name,name})
+          home=name
+        }
+        await save()
+      })
+      label.append(input,type)
+      card.append(label)
+    }
+    for(const [text,step] of [['←',-1],['→',1],['Remove',0]]){
+      const button=document.createElement('button')
+      button.textContent=text
+      button.disabled=!order[i+step]
+      button.onclick=()=>run(async()=>{
+        if(step)[order[i],order[i+step]]=[order[i+step],order[i]]
+        else{
+          if(!confirm('Permanently delete '+name+' from this project? Keep a separate original.'))return
+          await dir.removeEntry(name)
+          order.splice(i,1)
+          if(cover===name)cover=order[0]
+          if(home===name)home=null
+        }
+        await save()
+        await draw()
+      })
+      card.append(button)
+    }
+    $('tiles').append(card)
+  }
+}
+async function optimize(file){
+  const image=await createImageBitmap(file,{imageOrientation:'from-image'})
+  const canvas=document.createElement('canvas')
+  const ratio=Math.min(1,3200/Math.max(image.width,image.height))
+  canvas.width=Math.max(1,Math.round(image.width*ratio))
+  canvas.height=Math.max(1,Math.round(image.height*ratio))
+  const ctx=canvas.getContext('2d',{colorSpace:'srgb'})
+  ctx.fillStyle='white'
+  ctx.fillRect(0,0,canvas.width,canvas.height)
+  ctx.imageSmoothingQuality='high'
+  ctx.drawImage(image,0,0,canvas.width,canvas.height)
+  image.close()
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.94))
+  if(!blob)throw Error('JPEG conversion failed')
+  return blob
+}
+function batch(files){
+  if($('studio').disabled)return
+  run(async()=>{
+    for(const [i,file] of files.entries()){
+      message('Optimizing '+(i+1)+' / '+files.length)
+      const blob=await optimize(file)
+      const name='image-'+crypto.randomUUID()+'.jpg'
+      await write(dir,name,blob)
+      order.push(name)
+      if(!cover)cover=name
+      await save()
+    }
+    $('files').value=''
+    await draw()
+  })
+}
+$('files').onchange=e=>batch([...e.target.files])
+$('drop').ondragover=e=>e.preventDefault()
+$('drop').ondrop=e=>{e.preventDefault();batch([...e.dataTransfer.files])}
+let hasHomepage=false
+async function previewHomepage(file){
+  const img=$('homePreview')
+  if(img.src)URL.revokeObjectURL(img.src)
+  img.hidden=true
+  if(!file)return
+  img.src=URL.createObjectURL(file)
+  await img.decode()
+  img.hidden=false
+}
+async function loadHomepage(){
+  $('homeFile').value=''
+  $('saveHome').disabled=true
+  let file
+  try{file=await (await root.getFileHandle('homepage.jpg')).getFile()}
+  catch(error){if(error.name!=='NotFoundError')throw error}
+  hasHomepage=!!file
+  $('removeHome').hidden=!hasHomepage
+  try{
+    await previewHomepage(file)
+    $('homeStatus').textContent=file?'Saved homepage photo · '+root.name+'/homepage.jpg':'Using a collection photo when available.'
+  }catch{
+    $('homeStatus').textContent='Cannot display homepage.jpg. Choose a replacement photo.'
+  }
+}
+$('homeFile').onchange=()=>run(async()=>{
+  const file=$('homeFile').files[0]
+  if(!file)return loadHomepage()
+  try{await previewHomepage(file)}
+  catch{
+    await loadHomepage()
+    message('Could not open this image. Export a JPEG in Mac Preview and try again.')
+    return
+  }
+  $('homeStatus').textContent='Unsaved selection — click Save homepage photo.'
+  $('saveHome').disabled=false
+})
+$('saveHome').onclick=()=>run(async()=>{
+  message('Saving homepage photo…')
+  const blob=await optimize($('homeFile').files[0])
+  await write(root,'homepage.jpg',blob)
+  await loadHomepage()
+  if($('homePreview').hidden)throw Error('Could not verify homepage.jpg')
+  if($('choose').value)await draw()
+  message('Homepage photo saved locally.')
+})
+$('removeHome').onclick=()=>run(async()=>{
+  if(!confirm('Remove the separate homepage.jpg project copy and return to a collection photo? Your original in Finder stays untouched.'))return
+  await root.removeEntry('homepage.jpg')
+  await loadHomepage()
+  if($('choose').value)await draw()
+  message('Using collection photos again. Select Home under a collection photo to change it.')
+})
+async function showPortrait(){
+  const img=$('portraitPreview'), status=$('portraitStatus')
+  if(img.src)URL.revokeObjectURL(img.src)
+  img.hidden=true
+  const pending=$('portrait').files[0]
+  try{
+    const file=pending||await (await root.getFileHandle('portrait.jpg')).getFile()
+    img.src=URL.createObjectURL(file)
+    await img.decode()
+    img.hidden=false
+    status.textContent=pending?'Unsaved portrait — click Save profile to keep it.':'Saved portrait · '+root.name+'/portrait.jpg'
+  }catch(error){
+    if(!pending&&error.name==='NotFoundError'){
+      status.textContent='No portrait saved in this folder yet.'
+      return
+    }
+    status.textContent=error.name==='EncodingError'?'Cannot display this photo. In Mac Preview, choose File → Export → JPEG and select that copy.':'Cannot read the portrait. Check folder access in Chrome.'
+    if(pending)$('portrait').value=''
+  }
+}
+$('portrait').onchange=()=>run(showPortrait)
+$('saveProfile').onclick=()=>run(async()=>{
+  const bio=$('bio').value.trim(),email=$('email').value.trim(),social=$('social').value.trim()
+  if(!$('email').checkValidity())throw Error('Check email')
+  if(social)for(const url of social.split(/\s+/))if(new URL(url).protocol!=='https:')throw Error('Use HTTPS links')
+  const file=$('portrait').files[0]
+  if(file){
+    message('Saving portrait…')
+    await write(root,'portrait.jpg',await optimize(file))
+    $('portrait').value=''
+    await showPortrait()
+    if($('portraitPreview').hidden)throw Error('Could not verify portrait.jpg')
+  }
+  await write(root,'profile.json',{bio,email,social})
+  message(file?'Profile saved. Portrait verified in '+root.name+'/portrait.jpg':'Profile saved locally')
+})
+</script>
